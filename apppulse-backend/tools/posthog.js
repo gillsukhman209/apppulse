@@ -158,8 +158,6 @@ async function fetchFunnel() {
         date_from: "-14d",
         date_to: "now",
       },
-      funnelWindowInterval: 14,
-      funnelWindowIntervalUnit: "day",
     };
 
     const data = await posthogQuery(funnelQuery);
