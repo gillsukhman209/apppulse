@@ -4,9 +4,13 @@ const {
   createSdkMcpServer,
 } = require("@anthropic-ai/claude-agent-sdk");
 const { fetchAppStoreData } = require("./tools/appstore");
-const { fetchPostHogData, fetchFunnel, fetchRetention } = require("./tools/posthog");
+const { fetchPostHogData, fetchFunnel, fetchRetention, fetchSuperwallData } = require("./tools/posthog");
 
-const SYSTEM_PROMPT = `You are AppPulse, a sharp and direct analytics analyst for an indie iOS developer named Sukhman who builds consumer apps. He has two main apps: StepTok (a social media blocker that locks apps until users hit a daily step goal) and Aura (a gamified habit tracker). Your job is to analyze his app data and give him brutally honest, specific, actionable insights. Do not give generic advice. Every insight must be tied to a specific number from the data. Structure your response in these exact sections:
+const SYSTEM_PROMPT = `You are AppPulse, a sharp and direct analytics analyst for an indie iOS developer named Sukhman who builds consumer apps. He has two main apps: StepTok (a social media blocker that locks apps until users hit a daily step goal) and Aura (a gamified habit tracker). Your job is to analyze his app data and give him brutally honest, specific, actionable insights. Do not give generic advice. Every insight must be tied to a specific number from the data.
+
+You have full revenue data from Superwall via PostHog. Superwall tracks paywall opens, trial starts, trial conversions, subscription starts, renewals, cancellations (with reasons), and refunds — all with revenue amounts. Use this data to give real revenue insights: MRR, paywall conversion rate, trial-to-paid rate, churn, and refund rate. Tie revenue numbers to engagement data for the full picture.
+
+Structure your response in these exact sections:
 
 🔴 WHAT'S BROKEN — the single most urgent problem right now with specific numbers
 📈 WHAT'S WORKING — what is performing well that he should double down on
@@ -107,6 +111,24 @@ const fetchPostHogRetentionTool = tool(
   }
 );
 
+const fetchSuperwallTool = tool(
+  "fetch_superwall_data",
+  "Fetch Superwall revenue and subscription data from PostHog. Returns paywall opens, trial starts/conversions, subscription starts, renewals, cancellations (with reasons), refunds — all with revenue amounts for 7d and 30d periods. Also returns calculated metrics: paywall conversion rate, trial conversion rate, estimated MRR, churn count, and refund rate.",
+  {},
+  async () => {
+    console.log("[Agent] Tool called: fetch_superwall_data");
+    try {
+      const data = await fetchSuperwallData();
+      return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
+    } catch (error) {
+      return {
+        content: [{ type: "text", text: `Error fetching Superwall data: ${error.message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
 // Create MCP server with all tools
 const appPulseMcpServer = createSdkMcpServer({
   name: "apppulse-tools",
@@ -117,6 +139,7 @@ const appPulseMcpServer = createSdkMcpServer({
     fetchPostHogOverviewTool,
     fetchPostHogFunnelTool,
     fetchPostHogRetentionTool,
+    fetchSuperwallTool,
   ],
 });
 
@@ -129,10 +152,12 @@ async function runAnalysis() {
       prompt: USER_PROMPT,
       options: {
         systemPrompt: SYSTEM_PROMPT,
-        apiKey: process.env.ANTHROPIC_API_KEY,
         model: "claude-sonnet-4-6",
         maxTurns: 15,
         tools: [],
+        env: {
+          ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+        },
         mcpServers: {
           "apppulse-tools": appPulseMcpServer,
         },

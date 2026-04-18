@@ -3,15 +3,21 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const { runAnalysis } = require("./agent");
-const { saveAnalysis, getLatestAnalysis, getAnalysisHistory } = require("./db");
+const { saveAnalysis, getLatestAnalysis, getAnalysisHistory, clearAllData } = require("./db");
 const { startCron } = require("./cron");
-const { fetchPostHogData, fetchFunnel, fetchRetention } = require("./tools/posthog");
+const { fetchPostHogData, fetchFunnel, fetchRetention, fetchSuperwallData } = require("./tools/posthog");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json());
+
+// Request logger
+app.use((req, res, next) => {
+  console.log(`[Server] ${req.method} ${req.path}`);
+  next();
+});
 
 // Health check
 app.get("/health", (req, res) => {
@@ -46,6 +52,7 @@ app.post("/analyze", async (req, res) => {
 app.get("/latest", (req, res) => {
   try {
     const analysis = getLatestAnalysis();
+    console.log(`[Server] Latest analysis: ${analysis ? `#${analysis.id} from ${analysis.created_at}` : "none"}`);
 
     if (!analysis) {
       return res.json({
@@ -73,6 +80,7 @@ app.get("/history", (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 30;
     const analyses = getAnalysisHistory(limit);
+    console.log(`[Server] Returning ${analyses.length} analyses`);
 
     res.json({
       success: true,
@@ -88,15 +96,29 @@ app.get("/history", (req, res) => {
   }
 });
 
+// Clear all analysis data
+app.delete("/data", (req, res) => {
+  console.log("[Server] DELETE /data - Clearing all analysis data...");
+  try {
+    const deleted = clearAllData();
+    console.log(`[Server] Cleared ${deleted} analyses`);
+    res.json({ success: true, deleted });
+  } catch (error) {
+    console.error("[Server] Clear data failed:", error.message);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // Get raw metrics for visual dashboard
 app.get("/metrics", async (req, res) => {
   console.log("[Server] GET /metrics - Fetching raw metrics...");
 
   try {
-    const [overview, funnel, retention] = await Promise.all([
+    const [overview, funnel, retention, superwall] = await Promise.all([
       fetchPostHogData(),
       fetchFunnel(),
       fetchRetention(),
+      fetchSuperwallData(),
     ]);
 
     // Process DAU into clean array
@@ -180,6 +202,28 @@ app.get("/metrics", async (req, res) => {
       },
       funnel: funnelSteps,
       retention: retentionData,
+      superwall: superwall.error ? null : {
+        mrr: superwall.calculatedMetrics?.estimatedMRR || "$0.00",
+        paywallConversion: superwall.calculatedMetrics?.paywallConversionRate || "N/A",
+        trialConversion: superwall.calculatedMetrics?.trialConversionRate || "N/A",
+        refundRate: superwall.calculatedMetrics?.refundRate || "N/A",
+        churn7d: superwall.calculatedMetrics?.churnCount7d || 0,
+        period7d: {
+          paywallOpens: superwall.period7d?.sw_paywall_open || 0,
+          transactions: superwall.period7d?.sw_transaction_complete || 0,
+          trialStarts: superwall.period7d?.sw_trial_start || 0,
+          trialConverted: superwall.period7d?.sw_trial_converted || 0,
+          subscriptionStarts: superwall.period7d?.sw_subscription_start || 0,
+          renewals: superwall.period7d?.sw_renewal || 0,
+          cancellations: superwall.period7d?.sw_subscription_cancelled || 0,
+          refunds: superwall.period7d?.sw_refund || 0,
+          revenue: superwall.period7d?.revenue || {},
+        },
+        period30d: {
+          revenue: superwall.period30d?.revenue || {},
+        },
+        cancelReasons: superwall.cancellationReasons || {},
+      },
       timestamp: new Date().toISOString(),
     });
   } catch (error) {
@@ -214,6 +258,7 @@ app.listen(PORT, () => {
   console.log(`    GET  /latest   - Get latest analysis`);
   console.log(`    GET  /metrics  - Get raw metrics for dashboard`);
   console.log(`    GET  /history  - Get analysis history`);
+  console.log(`    DEL  /data     - Clear all saved analyses`);
   console.log(`========================================\n`);
 
   // Start the daily cron job

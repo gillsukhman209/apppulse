@@ -69,4 +69,11 @@ function getAnalysisHistory(limit = 30) {
   });
 }
 
-module.exports = { saveAnalysis, getLatestAnalysis, getAnalysisHistory };
+function clearAllData() {
+  const database = getDb();
+  const result = database.prepare("DELETE FROM analyses").run();
+  console.log(`[DB] Cleared all data (${result.changes} rows deleted)`);
+  return result.changes;
+}
+
+module.exports = { saveAnalysis, getLatestAnalysis, getAnalysisHistory, clearAllData };

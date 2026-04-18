@@ -277,4 +277,196 @@ async function fetchRetention() {
   }
 }
 
-module.exports = { fetchPostHogData, fetchFunnel, fetchRetention };
+async function fetchSuperwallData() {
+  try {
+    console.log("[PostHog] Fetching Superwall revenue data...");
+
+    const swEvents = [
+      "sw_paywall_open",
+      "sw_subscription_start",
+      "sw_trial_start",
+      "sw_trial_converted",
+      "sw_renewal",
+      "sw_subscription_cancelled",
+      "sw_refund",
+      "sw_transaction_complete",
+    ];
+
+    const revenueEvents = [
+      "sw_subscription_start",
+      "sw_renewal",
+      "sw_refund",
+    ];
+
+    // Use TrendsQuery for counts — one series per event
+    const countQuery = (period) => ({
+      kind: "TrendsQuery",
+      series: swEvents.map((event) => ({
+        kind: "EventsNode",
+        event,
+        math: "total",
+      })),
+      dateRange: { date_from: period, date_to: "now" },
+      interval: "day",
+    });
+
+    // Revenue sums for events that carry a revenue property
+    const revenueQuery = (period) => ({
+      kind: "TrendsQuery",
+      series: revenueEvents.map((event) => ({
+        kind: "EventsNode",
+        event,
+        math: "sum",
+        math_property: "revenue",
+      })),
+      dateRange: { date_from: period, date_to: "now" },
+      interval: "day",
+    });
+
+    // Cancellations grouped by reason
+    const cancelQuery = {
+      kind: "TrendsQuery",
+      series: [
+        {
+          kind: "EventsNode",
+          event: "sw_subscription_cancelled",
+          math: "total",
+        },
+      ],
+      breakdownFilter: {
+        breakdown: "cancelReason",
+        breakdown_type: "event",
+      },
+      dateRange: { date_from: "-7d", date_to: "now" },
+      interval: "day",
+    };
+
+    const [counts7d, counts30d, rev7d, rev30d, cancels] = await Promise.all([
+      posthogQuery(countQuery("-7d")),
+      posthogQuery(countQuery("-30d")),
+      posthogQuery(revenueQuery("-7d")),
+      posthogQuery(revenueQuery("-30d")),
+      posthogQuery(cancelQuery),
+    ]);
+
+    // Parse TrendsQuery counts — each result series maps to swEvents[i]
+    function parseCounts(data) {
+      const map = {};
+      const results = data.results || [];
+      for (let i = 0; i < results.length; i++) {
+        const series = results[i];
+        const event = swEvents[i];
+        const values = series.data || [];
+        const total = Array.isArray(values) ? values.reduce((s, v) => s + (v || 0), 0) : 0;
+        map[event] = total;
+      }
+      return map;
+    }
+
+    const c7 = parseCounts(counts7d);
+    const c30 = parseCounts(counts30d);
+
+    // Parse revenue totals
+    function parseRevenue(data) {
+      const totals = {};
+      const results = data.results || [];
+      for (let i = 0; i < results.length; i++) {
+        const series = results[i];
+        const event = revenueEvents[i];
+        const values = series.data || [];
+        const total = Array.isArray(values) ? values.reduce((s, v) => s + (v || 0), 0) : 0;
+        totals[event] = total / 100; // Superwall sends revenue in cents
+      }
+      return totals;
+    }
+
+    const r7 = parseRevenue(rev7d);
+    const r30 = parseRevenue(rev30d);
+
+    // Parse cancellation reasons from breakdown
+    const cancelReasons = {};
+    const cancelResults = cancels.results || [];
+    for (const series of cancelResults) {
+      const reason = series.breakdown_value || series.label || "unknown";
+      const values = series.data || [];
+      const total = Array.isArray(values) ? values.reduce((s, v) => s + (v || 0), 0) : 0;
+      if (total > 0) cancelReasons[reason] = total;
+    }
+
+    // --- Calculate derived metrics ---
+    const paywallOpens7d = c7["sw_paywall_open"] || 0;
+    const transactionsComplete7d = c7["sw_transaction_complete"] || 0;
+    const trialsStarted7d = c7["sw_trial_start"] || 0;
+    const trialsConverted7d = c7["sw_trial_converted"] || 0;
+    const churnCount7d = c7["sw_subscription_cancelled"] || 0;
+    const refundCount7d = c7["sw_refund"] || 0;
+
+    const paywallConversionRate = paywallOpens7d > 0
+      ? ((transactionsComplete7d / paywallOpens7d) * 100).toFixed(2) + "%"
+      : "N/A";
+
+    const trialConversionRate = trialsStarted7d > 0
+      ? ((trialsConverted7d / trialsStarted7d) * 100).toFixed(2) + "%"
+      : "N/A";
+
+    const renewalRevenue30d = r30["sw_renewal"] || 0;
+    const estimatedMRR = renewalRevenue30d; // 30-day renewal sum ≈ MRR
+
+    const totalTransactions7d = transactionsComplete7d + (c7["sw_renewal"] || 0);
+    const refundRate = totalTransactions7d > 0
+      ? ((refundCount7d / totalTransactions7d) * 100).toFixed(2) + "%"
+      : "N/A";
+
+    const result = {
+      period7d: {
+        sw_paywall_open: paywallOpens7d,
+        sw_subscription_start: c7["sw_subscription_start"] || 0,
+        sw_trial_start: trialsStarted7d,
+        sw_trial_converted: trialsConverted7d,
+        sw_renewal: c7["sw_renewal"] || 0,
+        sw_subscription_cancelled: churnCount7d,
+        sw_refund: refundCount7d,
+        sw_transaction_complete: transactionsComplete7d,
+        revenue: {
+          subscription_start: r7["sw_subscription_start"] || 0,
+          renewals: r7["sw_renewal"] || 0,
+          refunds: r7["sw_refund"] || 0,
+        },
+      },
+      period30d: {
+        sw_paywall_open: c30["sw_paywall_open"] || 0,
+        sw_subscription_start: c30["sw_subscription_start"] || 0,
+        sw_trial_start: c30["sw_trial_start"] || 0,
+        sw_trial_converted: c30["sw_trial_converted"] || 0,
+        sw_renewal: c30["sw_renewal"] || 0,
+        sw_subscription_cancelled: c30["sw_subscription_cancelled"] || 0,
+        sw_refund: c30["sw_refund"] || 0,
+        sw_transaction_complete: c30["sw_transaction_complete"] || 0,
+        revenue: {
+          subscription_start: r30["sw_subscription_start"] || 0,
+          renewals: renewalRevenue30d,
+          refunds: r30["sw_refund"] || 0,
+        },
+      },
+      calculatedMetrics: {
+        paywallConversionRate,
+        trialConversionRate,
+        estimatedMRR: `$${estimatedMRR.toFixed(2)}`,
+        churnCount7d,
+        refundRate,
+      },
+      cancellationReasons: cancelReasons,
+    };
+
+    console.log("[PostHog] Successfully fetched Superwall data");
+    return result;
+  } catch (error) {
+    console.error("[PostHog] Error fetching Superwall data:", error.message);
+    return {
+      error: error.message,
+      note: "Failed to fetch Superwall data from PostHog. Check that Superwall events are being tracked.",
+    };
+  }
+}
+
+module.exports = { fetchPostHogData, fetchFunnel, fetchRetention, fetchSuperwallData };
